@@ -27,6 +27,7 @@ function onOpen() {
     .createMenu('Formazione')
     .addItem('Crea cartella', 'creaCartella')
     .addItem('Crea cartella in un altro percorso', 'creaCartellaInAltroPercorso')
+    .addItem('Aggiorna riepiloghi eventi', 'aggiornaRiepiloghiEventi')
     .addSeparator()
     .addItem('Verifica aggiornamento', 'verificaAggiornamentoCalendario')
     .addToUi();
@@ -136,6 +137,11 @@ function courseColumns(sheet) {
     }
     columns[name] = column + 1;
   });
+  const eventHeader = name => headings.indexOf(normalize(name)) + 1;
+  columns.activity = eventHeader('Attività');
+  columns.expenses = eventHeader('Totale spese');
+  columns.end = eventHeader('Data fine');
+  columns.location = eventHeader('Sede o modalità');
   return columns;
 }
 
@@ -147,7 +153,10 @@ function readCourseRow(sheet, row, columns) {
   const codeText = String(cells[columns.code - 1]).trim();
   const code = normalize(codeText);
   const link = String(cells[columns.link - 1]).trim();
-  return { course, start, zone, code, codeText, link, key: JSON.stringify([course, start, zone, codeText, link]) };
+  const end = columns.end ? cells[columns.end - 1] : '';
+  const location = columns.location ? cells[columns.location - 1] : '';
+  return { course, start, end, zone, location, code, codeText, link,
+    key: JSON.stringify([course, start, end, zone, location, codeText, link]) };
 }
 
 function courseIdentity(event, manual) {
@@ -309,7 +318,10 @@ function connectCourseFolder(workbook, sheet, row, columns, ui, manual) {
       if (root.isTrashed()) throw new Error('La cartella di destinazione è nel cestino.');
       const route = identity.route;
       const segments = customParent ? [[savedCode]] :
-        (route.national ? [[route.category], [period.label, 'Corso ' + period.label, period.shortLabel]] :
+        (route.national ? [[route.category], [
+          ...(currentColumns.activity && currentColumns.expenses ? [savedCode] : []),
+          period.label, 'Corso ' + period.label, period.shortLabel,
+        ]] :
           [[route.category], identity.names, ...(route.specialization ? [[route.specialization]] : []), [savedCode]]);
       // Conserva il codice sulla riga anche se Drive richiede un nuovo tentativo.
       if (!columns.manualCode) sheet.getRange(row, currentColumns.code).setValue(savedCode);
@@ -321,7 +333,13 @@ function connectCourseFolder(workbook, sheet, row, columns, ui, manual) {
     sheet.getRange(row, currentColumns.link)
       .setRichTextValue(SpreadsheetApp.newRichTextValue().setText(url).setLinkUrl(url).build());
     SpreadsheetApp.flush();
-    workbook.toast('Cartella collegata al corso ' + savedCode + '.', 'Formazione');
+    if (currentColumns.activity && currentColumns.expenses) {
+      const courseFolder = DriveApp.getFolderById(folderId(url));
+      setupEvent(workbook, sheet, row, currentColumns, current, savedCode, courseFolder);
+      workbook.toast('Cartella del modulo e scheda evento collegate al corso ' + savedCode + '.', 'Formazione');
+    } else {
+      workbook.toast('Cartella collegata al corso ' + savedCode + '.', 'Formazione');
+    }
   } finally {
     lock.releaseLock();
   }
@@ -487,4 +505,198 @@ function isDate(value) {
 
 function normalize(value) {
   return String(value).normalize('NFKC').trim().replace(/\s+/g, ' ').toUpperCase();
+}
+
+const EVENT_SYNC_HANDLER = 'aggiornaRiepiloghiEventiAutomatico';
+const EVENT_SYNC_CALENDAR = 'formazione.eventi.calendario';
+const EVENT_SYNC_TRIGGER = 'formazione.eventi.trigger';
+const EVENT_SHEETS = { activities: 'Attività', expenses: 'Spese', summary: 'Riepilogo' };
+const EURO_FORMAT = '"€" #,##0.00';
+
+function setupEvent(workbook, calendar, row, columns, event, code, courseFolder) {
+  const activity = calendar.getRange(row, columns.activity);
+  const link = activity.getRichTextValue()?.getLinkUrl();
+  let eventBook;
+  if (link) {
+    const id = eventSpreadsheetId(link);
+    if (!id) throw new Error('La cella Attività contiene un link che non è una scheda Google Fogli.');
+    eventBook = SpreadsheetApp.openById(id);
+  } else {
+    if (activity.getValue() !== '' || (activity.getNote() && !activity.getNote().startsWith('evento:'))) {
+      throw new Error('La cella Attività contiene già informazioni. Libera la cella per creare la scheda.');
+    }
+    if (courseFolder.isTrashed()) throw new Error('La cartella del corso è nel cestino.');
+    const tz = workbook.getSpreadsheetTimeZone();
+    let state = readEventSetup(activity);
+    if (!state) {
+      const date = isDate(event.start) ? ' – ' + Utilities.formatDate(event.start, tz, 'yyyy-MM-dd') : '';
+      const baseName = event.course + date;
+      const used = findFolder(courseFolder, [baseName]);
+      const folder = used ? baseName + ' – ' + Utilities.getUuid().slice(0, 8) : baseName;
+      state = { folder, course: courseFolder.getId() };
+      saveEventSetup(activity, state);
+    } else if (state.course !== courseFolder.getId()) {
+      throw new Error('La cartella del corso è cambiata mentre preparavi la scheda evento.');
+    }
+    const moduleFolder = findOrCreateFolder(courseFolder, [state.folder]);
+    if (state.spreadsheet) {
+      eventBook = SpreadsheetApp.openById(state.spreadsheet);
+    } else {
+      eventBook = SpreadsheetApp.create('Scheda evento – ' + code + ' – ' + state.folder);
+      state.spreadsheet = eventBook.getId();
+      saveEventSetup(activity, state);
+    }
+    initializeEventSpreadsheet(eventBook, workbook, event, code);
+    const file = DriveApp.getFileById(eventBook.getId());
+    const parents = file.getParents();
+    let stored = false;
+    while (parents.hasNext()) stored = parents.next().getId() === moduleFolder.getId() || stored;
+    if (!stored) file.moveTo(moduleFolder);
+  }
+
+  writeEventSummary(calendar, row, columns, eventBook);
+  SpreadsheetApp.flush();
+  if (activity.getNote().startsWith('evento:')) activity.clearNote();
+  ensureEventSync(workbook);
+}
+
+function readEventSetup(cell) {
+  const note = cell.getNote();
+  return note.startsWith('evento:') ? JSON.parse(note.slice('evento:'.length)) : null;
+}
+
+function saveEventSetup(cell, state) {
+  cell.setNote('evento:' + JSON.stringify(state));
+  SpreadsheetApp.flush();
+}
+
+function initializeEventSpreadsheet(book, workbook, event, code) {
+  book.setSpreadsheetLocale(workbook.getSpreadsheetLocale());
+  book.setSpreadsheetTimeZone(workbook.getSpreadsheetTimeZone());
+  const activity = book.getSheetByName(EVENT_SHEETS.activities) ||
+    (book.getSheets().length === 1 && book.getSheets()[0].getLastRow() === 0
+      ? book.getSheets()[0].setName(EVENT_SHEETS.activities) : book.insertSheet(EVENT_SHEETS.activities));
+  const expenses = book.getSheetByName(EVENT_SHEETS.expenses) || book.insertSheet(EVENT_SHEETS.expenses);
+  const summary = book.getSheetByName(EVENT_SHEETS.summary) || book.insertSheet(EVENT_SHEETS.summary);
+
+  if (!activity.getLastRow()) {
+    eventTableHeader(activity, ['Attività', 'Completata', 'Note'], [360, 112, 340]);
+  }
+  activity.getRange(2, 2, activity.getMaxRows() - 1, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireCheckbox().setAllowInvalid(false).build());
+  if (!expenses.getLastRow()) {
+    eventTableHeader(expenses, ['Importo', 'Descrizione', 'Impegno', 'RIF', 'Note', 'Tipo di pagamento'],
+      [115, 290, 125, 112, 265, 175]);
+  }
+  expenses.getRange(2, 1, expenses.getMaxRows() - 1, 1).setNumberFormat(EURO_FORMAT);
+  if (!summary.getLastRow()) {
+    eventTableHeader(summary, ['Riepilogo evento', 'Valore'], [180, 350]);
+  }
+  if (summary.getLastRow() < 2) {
+    summary.getRange(2, 1, 9, 2).setValues([
+      ['Totale spese', ''], ['Attività totali', ''], ['Attività completate', ''],
+      ['Modulo', safeCellText(event.course)], ['Corso', safeCellText(code)],
+      ['Data inizio', isDate(event.start) ? event.start : ''], ['Data fine', isDate(event.end) ? event.end : ''],
+      ['Zona', safeCellText(event.zone)], ['Sede o modalità', safeCellText(event.location)],
+    ]);
+  }
+  const formulas = [
+    '=SUM(Spese!A2:A)',
+    `=SUMPRODUCT(--('Attività'!A2:A<>""))`,
+    `=SUMPRODUCT(('Attività'!A2:A<>"")*('Attività'!B2:B=TRUE))`,
+  ];
+  formulas.forEach((formula, index) => {
+    const cell = summary.getRange(index + 2, 2);
+    if (cell.isBlank()) cell.setFormula(formula);
+  });
+  summary.getRange(2, 2).setNumberFormat(EURO_FORMAT);
+  summary.getRange(7, 2, 2, 1).setNumberFormat('dd/mm/yyyy');
+  SpreadsheetApp.flush();
+}
+
+function safeCellText(value) {
+  const text = String(value == null ? '' : value);
+  return text.startsWith('=') ? "'" + text : text;
+}
+
+function eventTableHeader(sheet, labels, widths) {
+  sheet.getRange(1, 1, 1, labels.length).setValues([labels])
+    .setFontWeight('bold').setBackground('#e8eef5');
+  sheet.setFrozenRows(1);
+  widths.forEach((width, index) => sheet.setColumnWidth(index + 1, width));
+}
+
+function eventSpreadsheetId(url) {
+  const match = /^https:\/\/docs\.google\.com\/spreadsheets\/d\/([\w-]+)(?:[/?#]|$)/.exec(url || '');
+  return match ? match[1] : null;
+}
+
+function writeEventSummary(sheet, row, columns, book, requireExistingLink) {
+  const summary = book.getSheetByName(EVENT_SHEETS.summary);
+  if (!summary) throw new Error('Nella scheda evento manca il foglio Riepilogo.');
+  const [[total], [tasks], [completed]] = summary.getRange('B2:B4').getValues();
+  if (![total, tasks, completed].every(Number.isFinite)) {
+    throw new Error('Controlla le formule del foglio Riepilogo nella scheda evento.');
+  }
+  const cell = sheet.getRange(row, columns.activity);
+  const label = tasks ? 'Scheda evento · ' + completed + '/' + tasks : 'Scheda evento';
+  const url = book.getUrl();
+  const current = cell.getRichTextValue();
+  if (requireExistingLink && eventSpreadsheetId(current?.getLinkUrl()) !== book.getId()) return false;
+  if (current?.getText() !== label || current?.getLinkUrl() !== url) {
+    cell.setRichTextValue(SpreadsheetApp.newRichTextValue().setText(label).setLinkUrl(url).build());
+  }
+  const expense = sheet.getRange(row, columns.expenses);
+  if (expense.getValue() !== total) expense.setValue(total);
+  return true;
+}
+
+function ensureEventSync(workbook) {
+  const properties = PropertiesService.getDocumentProperties();
+  properties.setProperty(EVENT_SYNC_CALENDAR, workbook.getId());
+  if (properties.getProperty(EVENT_SYNC_TRIGGER)) return;
+  const existing = ScriptApp.getProjectTriggers().find(trigger => trigger.getHandlerFunction() === EVENT_SYNC_HANDLER);
+  const trigger = existing || ScriptApp.newTrigger(EVENT_SYNC_HANDLER).timeBased().everyMinutes(15).create();
+  properties.setProperty(EVENT_SYNC_TRIGGER, trigger.getUniqueId());
+}
+
+function aggiornaRiepiloghiEventi() {
+  const workbook = SpreadsheetApp.getActiveSpreadsheet();
+  const result = refreshEventSummaries(workbook);
+  workbook.toast(result + ' schede aggiornate.', 'Formazione');
+}
+
+function aggiornaRiepiloghiEventiAutomatico() {
+  const id = PropertiesService.getDocumentProperties().getProperty(EVENT_SYNC_CALENDAR);
+  if (id) refreshEventSummaries(SpreadsheetApp.openById(id));
+}
+
+function refreshEventSummaries(workbook) {
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(5000)) throw new Error('Aggiornamento già in corso. Riprova tra poco.');
+  try {
+    let count = 0;
+    const failures = [];
+    workbook.getSheets().forEach(sheet => {
+      const columns = courseColumns(sheet);
+      const lastRow = sheet.getLastRow();
+      if (!columns?.activity || !columns.expenses || lastRow < 2) return;
+      const entries = sheet.getRange(2, columns.activity, lastRow - 1, 1).getRichTextValues();
+      entries.forEach(([entry], index) => {
+        const id = eventSpreadsheetId(entry?.getLinkUrl());
+        if (!id) return;
+        try {
+          const row = index + 2;
+          if (writeEventSummary(sheet, row, columns, SpreadsheetApp.openById(id), true)) count++;
+        } catch (error) {
+          failures.push(sheet.getName() + ' riga ' + (index + 2) + ': ' + error.message);
+        }
+      });
+    });
+    SpreadsheetApp.flush();
+    if (failures.length) throw new Error(failures.slice(0, 5).join('\n'));
+    return count;
+  } finally {
+    lock.releaseLock();
+  }
 }
