@@ -57,6 +57,11 @@ function connectEventFolder(useCustomParent) {
 
     const sheet = selection.getSheet();
     const rowNumber = selection.getRow();
+    const columns = courseColumns(sheet);
+    if (columns) {
+      connectCourseFolder(workbook, sheet, rowNumber, columns, ui, useCustomParent);
+      return;
+    }
     const initial = readEvent(sheet, rowNumber);
     if (initial.link) {
       workbook.toast('La riga è già collegata alla sua cartella Drive.', 'Formazione');
@@ -100,6 +105,206 @@ function connectEventFolder(useCustomParent) {
     }
   } catch (error) {
     ui.alert('Crea cartella', error.message, ui.ButtonSet.OK);
+  }
+}
+
+// I codici identificano il corso, indipendentemente dalle date dei singoli moduli.
+const COURSE_CODE_TYPES = {
+  'I livello': 'I', 'II livello': 'II', 'III livello': 'III', AdC: 'ADC',
+  'First Aid': 'FA', STEAM: 'STEAM', Mancino: 'MANCINO', Naufraghi: 'NAUFRAGHI',
+};
+const COURSE_CODE_PATTERN = /^(20\d{2})-([A-Z]+)-([A-Z]+(?:-[A-Z]+)*)-(\d{3,})$/;
+const COURSE_HEADERS = {
+  course: 'Corso', start: 'Data inizio', zone: 'Zona', code: 'Codice corso', link: 'Cartella Drive',
+};
+
+function courseColumns(sheet) {
+  const width = sheet.getLastColumn();
+  if (!width) return null;
+  const headings = sheet.getRange(1, 1, 1, width).getDisplayValues()[0].map(normalize);
+  if (!headings.includes('CODICE CORSO')) return null;
+  const columns = { width };
+  Object.entries(COURSE_HEADERS).forEach(([name, title]) => {
+    const key = normalize(title);
+    const column = headings.indexOf(key);
+    if (column < 0 || column !== headings.lastIndexOf(key)) {
+      throw new Error('Nel foglio «' + sheet.getName() + '» serve una sola colonna «' + title + '».');
+    }
+    columns[name] = column + 1;
+  });
+  return columns;
+}
+
+function readCourseRow(sheet, row, columns) {
+  const cells = sheet.getRange(row, 1, 1, columns.width).getValues()[0];
+  const course = String(cells[columns.course - 1]).trim();
+  const start = cells[columns.start - 1];
+  const zone = cells[columns.zone - 1];
+  const code = normalize(cells[columns.code - 1]);
+  const link = String(cells[columns.link - 1]).trim();
+  return { course, start, zone, code, link, key: JSON.stringify([course, start, zone, code, link]) };
+}
+
+function courseIdentity(event, manual) {
+  const label = normalize(event.course).replace(/^BS\s*&\s*S$/, 'BSS');
+  if (!label) throw new Error('Compila la colonna Corso.');
+  const datedCourse = /^(II LIVELLO|III LIVELLO)\s+(\d{2,4}\s*[-–—/]\s*\d{2,4})$/.exec(label);
+  const route = COURSE_ROUTES[datedCourse ? datedCourse[1] : label];
+  if (label === 'TUTOR' && !manual) {
+    throw new Error('Scegli Tutor II livello oppure Tutor III livello.');
+  }
+  let zone = 'NAZ';
+  let names = [];
+  if (route && route.zonal) {
+    if (manual && !String(event.zone).trim()) {
+      zone = 'ND';
+    } else {
+      names = zoneNames(event.zone);
+      zone = names[1];
+    }
+  }
+  const type = route && route.specialization
+    ? (route.specialization === 'Base' ? 'FOILB' : 'FOILA')
+    : COURSE_CODE_TYPES[route ? route.category : event.course] ||
+      (label === 'MANCINO' || label === 'NAUFRAGHI' ? label : 'ALTRO');
+  const period = datedCourse ? nationalEdition(datedCourse[2].replace(/^\d{2}(?=\s*[-–—/])/, (shortYear => '20' + shortYear))) : null;
+  return { route, type, zone, names, period };
+}
+
+function registeredCourseLinks(workbook, ownSheet) {
+  const links = new Map();
+  const testing = normalize(ownSheet.getName()) === 'TEST CALENDARIO';
+  workbook.getSheets().forEach(sheet => {
+    if ((normalize(sheet.getName()) === 'TEST CALENDARIO') !== testing) return;
+    const count = sheet.getLastRow() - 1;
+    if (count < 1) return;
+    const columns = courseColumns(sheet);
+    if (!columns) return;
+    const codes = sheet.getRange(2, columns.code, count, 1).getValues();
+    const urls = sheet.getRange(2, columns.link, count, 1).getValues();
+    codes.forEach(([value], i) => {
+      const code = normalize(value);
+      const url = String(urls[i][0]).trim();
+      if (!COURSE_CODE_PATTERN.test(code) || !url) return;
+      if (!links.has(code)) links.set(code, new Set());
+      links.get(code).add(url);
+    });
+  });
+  return links;
+}
+
+function courseMatchesCode(code, identity) {
+  const parts = COURSE_CODE_PATTERN.exec(code);
+  return Boolean(parts && parts[2] === identity.type &&
+    (parts[3] === identity.zone || (identity.route?.zonal && parts[3] === 'ND')) &&
+    (!identity.period || parts[1] === String(identity.period.start)));
+}
+
+function connectCourseFolder(workbook, sheet, row, columns, ui, manual) {
+  const initial = readCourseRow(sheet, row, columns);
+  const identity = courseIdentity(initial, manual);
+  const links = registeredCourseLinks(workbook, sheet);
+  let code = initial.code;
+  if (!code && !initial.link && !manual) {
+    const options = [...links.keys()].filter(value => courseMatchesCode(value, identity)).sort().reverse();
+    if (options.length) {
+      const answer = ui.prompt('Codice corso',
+        'Per collegare il modulo, incolla un codice esistente. Scrivi NUOVO se inizi un altro corso.\n\n' +
+        options.slice(0, 12).join('\n'), ui.ButtonSet.OK_CANCEL);
+      if (answer.getSelectedButton() !== ui.Button.OK) return;
+      const choice = normalize(answer.getResponseText());
+      if (choice !== 'NUOVO') {
+        if (!options.includes(choice)) throw new Error('Scegli un codice esistente oppure scrivi NUOVO.');
+        code = choice;
+      }
+    }
+  }
+  if (code && !courseMatchesCode(code, identity)) {
+    throw new Error('Il Codice corso non corrisponde al tipo di corso, alla Zona o all’edizione.');
+  }
+
+  const alreadyLinked = initial.link || (code && links.has(code));
+  let period = identity.period;
+  let customParent;
+  if (!alreadyLinked) {
+    if (identity.route?.national && !period) {
+      const answer = ui.prompt('Edizione del corso',
+        'Indica gli anni dell’intero corso, per esempio 2026-2027.', ui.ButtonSet.OK_CANCEL);
+      if (answer.getSelectedButton() !== ui.Button.OK) return;
+      period = nationalEdition(answer.getResponseText().trim());
+    }
+    if (manual || !identity.route) {
+      const answer = ui.prompt('Cartella di destinazione',
+        'Incolla il link della cartella in cui creare la cartella del corso.', ui.ButtonSet.OK_CANCEL);
+      if (answer.getSelectedButton() !== ui.Button.OK) return;
+      customParent = folderId(answer.getResponseText());
+    }
+  }
+  const year = period ? String(period.start) : (code ? code.slice(0, 4) :
+    (isDate(initial.start) ? Utilities.formatDate(initial.start, workbook.getSpreadsheetTimeZone(), 'yyyy') : ''));
+  if (!year) throw new Error('Compila Data inizio per generare il Codice corso.');
+  if (code && year !== code.slice(0, 4)) throw new Error('Gli anni non corrispondono al Codice corso.');
+
+  const lock = LockService.getDocumentLock();
+  lock.waitLock(15000);
+  try {
+    // Rileggi riga e intestazioni dopo i prompt, che sospendono lo script.
+    const currentColumns = courseColumns(sheet);
+    const current = currentColumns && readCourseRow(sheet, row, currentColumns);
+    if (!current || current.key !== initial.key) {
+      throw new Error('La riga è cambiata. Seleziona di nuovo l’evento e riprova.');
+    }
+    const currentLinks = registeredCourseLinks(workbook, sheet);
+    const candidates = code ? new Set(currentLinks.get(code)) : new Set();
+    if (current.link) candidates.add(current.link);
+    if (candidates.size > 1) throw new Error('Alcune righe con questo codice hanno link Drive diversi.');
+    let url = candidates.values().next().value;
+    if (!code && identity.route?.national) {
+      const sameEdition = [...currentLinks.keys()].filter(value =>
+        value.startsWith(year + '-' + identity.type + '-NAZ-'));
+      if (sameEdition.length) {
+        throw new Error('Esiste già un codice per questo livello e anno. Usa ' + sameEdition.join(' oppure ') + '.');
+      }
+    }
+
+    const testing = normalize(sheet.getName()) === 'TEST CALENDARIO';
+    if (!code) {
+      const prefix = [year, identity.type, identity.zone].join('-') + '-';
+      const props = PropertiesService.getDocumentProperties();
+      const key = 'formazione.codice.' + (testing ? 'test.' : '') + prefix;
+      let sequence = Number(props.getProperty(key)) || 0;
+      currentLinks.forEach((_, existing) => {
+        if (existing.startsWith(prefix)) sequence = Math.max(sequence, Number(existing.slice(prefix.length)));
+      });
+      sequence++;
+      code = prefix + String(sequence).padStart(3, '0');
+      props.setProperty(key, String(sequence));
+    }
+
+    if (!url) {
+      if (identity.route?.national && !period && !customParent) {
+        throw new Error('Il collegamento del corso è cambiato. Riprova dalla riga selezionata.');
+      }
+      const root = customParent ? DriveApp.getFolderById(customParent) :
+        findCalendarRoot(workbook.getId(), year, testing);
+      if (root.isTrashed()) throw new Error('La cartella di destinazione è nel cestino.');
+      const route = identity.route;
+      const segments = customParent ? [[code]] :
+        (route.national ? [[route.category], [period.label, 'Corso ' + period.label, period.shortLabel]] :
+          [[route.category], identity.names, ...(route.specialization ? [[route.specialization]] : []), [code]]);
+      // Conserva il codice sulla riga anche se Drive richiede un nuovo tentativo.
+      sheet.getRange(row, currentColumns.code).setValue(code);
+      SpreadsheetApp.flush();
+      url = segments.reduce((parent, names) => findOrCreateFolder(parent, names), root).getUrl();
+    } else {
+      sheet.getRange(row, currentColumns.code).setValue(code);
+    }
+    sheet.getRange(row, currentColumns.link)
+      .setRichTextValue(SpreadsheetApp.newRichTextValue().setText(url).setLinkUrl(url).build());
+    SpreadsheetApp.flush();
+    workbook.toast('Cartella collegata al corso ' + code + '.', 'Formazione');
+  } finally {
+    lock.releaseLock();
   }
 }
 
