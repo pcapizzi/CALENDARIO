@@ -27,7 +27,14 @@ function onOpen() {
     .createMenu('Formazione')
     .addItem('Crea cartella', 'creaCartella')
     .addItem('Crea cartella in un altro percorso', 'creaCartellaInAltroPercorso')
+    .addSeparator()
+    .addItem('Verifica aggiornamento', 'verificaAggiornamentoCalendario')
     .addToUi();
+}
+
+function verificaAggiornamentoCalendario() {
+  SpreadsheetApp.getActiveSpreadsheet()
+    .toast('La versione di prova del codice è attiva.', 'Formazione');
 }
 
 function creaCartella() {
