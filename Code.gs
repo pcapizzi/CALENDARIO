@@ -56,16 +56,13 @@ function connectEventFolder(useCustomParent) {
       return;
     }
     const route = eventRoute(initial, workbook.getSpreadsheetTimeZone(), useCustomParent);
-    const properties = PropertiesService.getDocumentProperties();
-    const rootKey = route.year ? 'formazione.drive.' + route.year : null;
-    let rootId = rootKey ? properties.getProperty(rootKey) : null;
-    if (!rootId) {
-      const instruction = rootKey
-        ? 'Incolla il link o l’ID della cartella Formazione dentro ' + route.year + '. Verrà ricordato per questo calendario.'
-        : 'Incolla il link o l’ID della cartella Drive in cui archiviare «' + route.segments[0][0] + '».';
+    const isTestSheet = normalize(sheet.getName()) === 'TEST CALENDARIO';
+    let customParentId;
+    if (!route.year) {
+      const instruction = 'Incolla il link o l’ID della cartella Drive in cui archiviare «' + route.segments[0][0] + '».';
       const answer = ui.prompt('Cartella di destinazione', instruction, ui.ButtonSet.OK_CANCEL);
       if (answer.getSelectedButton() !== ui.Button.OK) return;
-      rootId = folderId(answer.getResponseText());
+      customParentId = folderId(answer.getResponseText());
     }
 
     // I prompt sospendono lo script. Prendi il lock solo dopo la risposta.
@@ -81,13 +78,10 @@ function connectEventFolder(useCustomParent) {
         throw new Error('La riga è cambiata. Seleziona di nuovo l’evento e riprova.');
       }
 
-      const savedRoot = rootKey ? properties.getProperty(rootKey) : null;
-      const parent = DriveApp.getFolderById(savedRoot || rootId);
+      const parent = customParentId
+        ? DriveApp.getFolderById(customParentId)
+        : findCalendarRoot(workbook.getId(), route.year, isTestSheet);
       if (parent.isTrashed()) throw new Error('La cartella di destinazione è nel cestino.');
-      if (rootKey && !savedRoot) {
-        checkYearRoot(parent, route.year);
-        properties.setProperty(rootKey, rootId);
-      }
 
       const folder = route.segments.reduce((parentFolder, names) => findOrCreateFolder(parentFolder, names), parent);
       const url = folder.getUrl();
@@ -178,26 +172,66 @@ function zoneNames(value) {
 }
 
 function findOrCreateFolder(parent, names) {
+  return findFolder(parent, names) || parent.createFolder(names[0]);
+}
+
+function findFolder(parent, names) {
+  return findUniqueFolder(parent.getFolders(), names, 'dentro «' + parent.getName() + '»');
+}
+
+function findUniqueFolder(folders, names, location) {
   const acceptedNames = new Set(names.map(normalize));
-  const folders = parent.getFolders();
   let match = null;
   while (folders.hasNext()) {
     const folder = folders.next();
     if (folder.isTrashed() || !acceptedNames.has(normalize(folder.getName()))) continue;
-    if (match) throw new Error('Più cartelle corrispondono a «' + names[0] + '» dentro «' + parent.getName() + '».');
+    if (match) throw new Error('Più cartelle corrispondono a «' + names[0] + '» ' + location + '.');
     match = folder;
   }
-  return match || parent.createFolder(names[0]);
+  return match;
 }
 
-function checkYearRoot(folder, year) {
-  if (normalize(folder.getName()) === 'FORMAZIONE') {
-    const parents = folder.getParents();
-    while (parents.hasNext()) {
-      if (parents.next().getName().trim() === String(year)) return;
+function findCalendarRoot(spreadsheetId, year, isTestSheet) {
+  const file = DriveApp.getFileById(spreadsheetId);
+  const formation = findUniqueFolder(file.getParents(), ['Formazione'], 'tra le cartelle del calendario');
+  const calendarYear = formation && findParent(formation, name => /^20\d{2}$/.test(name));
+
+  if (calendarYear) {
+    if (!isTestSheet && normalize(calendarYear.getName()) === String(year)) return formation;
+
+    const archive = findParent(calendarYear, () => true);
+    const targetYear = isTestSheet ? '2027' : String(year);
+    const yearFolder = normalize(calendarYear.getName()) === targetYear
+      ? calendarYear
+      : archive && findFolder(archive, [targetYear]);
+    const destination = isTestSheet ? 'TEST Calendario FIV' : 'Formazione';
+    const root = yearFolder && findFolder(yearFolder, [destination]);
+    if (root) return root;
+  }
+
+  if (isTestSheet) throw new Error('Non trovo la cartella di prova 2027 / TEST Calendario FIV.');
+
+  // Riusa le impostazioni dei calendari già configurati che sono stati spostati.
+  const savedRoot = PropertiesService.getDocumentProperties().getProperty('formazione.drive.' + year);
+  if (savedRoot) {
+    const previous = DriveApp.getFolderById(savedRoot);
+    if (normalize(previous.getName()) === 'FORMAZIONE' && findParent(previous, name => name === String(year))) {
+      return previous;
     }
   }
-  throw new Error('Indica la cartella Formazione dentro ' + year + '.');
+  throw new Error('Non trovo ' + year + ' / Formazione. Per scegliere la destinazione usa «Crea cartella in un altro percorso».');
+}
+
+function findParent(folder, matchesName) {
+  const parents = folder.getParents();
+  let match = null;
+  while (parents.hasNext()) {
+    const parent = parents.next();
+    if (parent.isTrashed() || !matchesName(normalize(parent.getName()))) continue;
+    if (match) throw new Error('La cartella «' + folder.getName() + '» ha più cartelle superiori compatibili.');
+    match = parent;
+  }
+  return match;
 }
 
 function folderName(value) {
