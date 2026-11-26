@@ -122,9 +122,13 @@ function courseColumns(sheet) {
   const width = sheet.getLastColumn();
   if (!width) return null;
   const headings = sheet.getRange(1, 1, 1, width).getDisplayValues()[0].map(normalize);
-  if (!headings.includes('CODICE CORSO')) return null;
-  const columns = { width };
-  Object.entries(COURSE_HEADERS).forEach(([name, title]) => {
+  const hasAutomaticCode = headings.includes('CODICE CORSO');
+  const hasManualCode = !hasAutomaticCode && ['MODULO', 'CORSO', 'DATA INIZIO', 'CARTELLA DRIVE']
+    .every(header => headings.includes(header));
+  if (!hasAutomaticCode && !hasManualCode) return null;
+  const columns = { width, manualCode: hasManualCode };
+  const fields = hasManualCode ? { ...COURSE_HEADERS, course: 'Modulo', code: 'Corso' } : COURSE_HEADERS;
+  Object.entries(fields).forEach(([name, title]) => {
     const key = normalize(title);
     const column = headings.indexOf(key);
     if (column < 0 || column !== headings.lastIndexOf(key)) {
@@ -140,16 +144,17 @@ function readCourseRow(sheet, row, columns) {
   const course = String(cells[columns.course - 1]).trim();
   const start = cells[columns.start - 1];
   const zone = cells[columns.zone - 1];
-  const code = normalize(cells[columns.code - 1]);
+  const codeText = String(cells[columns.code - 1]).trim();
+  const code = normalize(codeText);
   const link = String(cells[columns.link - 1]).trim();
-  return { course, start, zone, code, link, key: JSON.stringify([course, start, zone, code, link]) };
+  return { course, start, zone, code, codeText, link, key: JSON.stringify([course, start, zone, codeText, link]) };
 }
 
 function courseIdentity(event, manual) {
-  const label = normalize(event.course).replace(/^BS\s*&\s*S$/, 'BSS');
-  if (!label) throw new Error('Compila la colonna Corso.');
+  const label = normalize(event.course).split(/\s+[-–—]\s+/)[0].replace(/^BS\s*&\s*S$/, 'BSS');
+  if (!label) throw new Error('Compila il tipo di corso o modulo.');
   const datedCourse = /^(II LIVELLO|III LIVELLO)\s+(\d{2,4}\s*[-–—/]\s*\d{2,4})$/.exec(label);
-  const route = COURSE_ROUTES[datedCourse ? datedCourse[1] : label];
+  const route = COURSE_ROUTES[datedCourse ? datedCourse[1] : label === 'ESAME I LIVELLO' ? 'BSS' : label];
   if (label === 'TUTOR' && !manual) {
     throw new Error('Scegli Tutor II livello oppure Tutor III livello.');
   }
@@ -185,7 +190,7 @@ function registeredCourseLinks(workbook, ownSheet) {
     codes.forEach(([value], i) => {
       const code = normalize(value);
       const url = String(urls[i][0]).trim();
-      if (!COURSE_CODE_PATTERN.test(code) || !url) return;
+      if (!code || !url) return;
       if (!links.has(code)) links.set(code, new Set());
       links.get(code).add(url);
     });
@@ -202,9 +207,14 @@ function courseMatchesCode(code, identity) {
 
 function connectCourseFolder(workbook, sheet, row, columns, ui, manual) {
   const initial = readCourseRow(sheet, row, columns);
-  const identity = courseIdentity(initial, manual);
+  if (columns.manualCode && (!initial.course || !initial.code)) {
+    throw new Error('Scegli il Modulo e inserisci il codice del corso nella colonna Corso.');
+  }
+  if (columns.manualCode) folderName(initial.codeText);
   const links = registeredCourseLinks(workbook, sheet);
   let code = initial.code;
+  const reuseManualCode = columns.manualCode && links.has(code);
+  const identity = reuseManualCode ? {} : courseIdentity(initial, manual);
   if (!code && !initial.link && !manual) {
     const options = [...links.keys()].filter(value => courseMatchesCode(value, identity)).sort().reverse();
     if (options.length) {
@@ -219,7 +229,7 @@ function connectCourseFolder(workbook, sheet, row, columns, ui, manual) {
       }
     }
   }
-  if (code && !courseMatchesCode(code, identity)) {
+  if (code && !columns.manualCode && !courseMatchesCode(code, identity)) {
     throw new Error('Il Codice corso non corrisponde al tipo di corso, alla Zona o all’edizione.');
   }
 
@@ -240,10 +250,12 @@ function connectCourseFolder(workbook, sheet, row, columns, ui, manual) {
       customParent = folderId(answer.getResponseText());
     }
   }
-  const year = period ? String(period.start) : (code ? code.slice(0, 4) :
-    (isDate(initial.start) ? Utilities.formatDate(initial.start, workbook.getSpreadsheetTimeZone(), 'yyyy') : ''));
-  if (!year) throw new Error('Compila Data inizio per generare il Codice corso.');
-  if (code && year !== code.slice(0, 4)) throw new Error('Gli anni non corrispondono al Codice corso.');
+  const codeYear = COURSE_CODE_PATTERN.exec(code)?.[1];
+  const eventYear = isDate(initial.start)
+    ? Utilities.formatDate(initial.start, workbook.getSpreadsheetTimeZone(), 'yyyy') : '';
+  const year = period ? String(period.start) : (columns.manualCode ? eventYear : codeYear || eventYear);
+  if (!alreadyLinked && !year) throw new Error('Compila Data inizio per individuare la cartella del corso.');
+  if (!columns.manualCode && codeYear && year !== codeYear) throw new Error('Gli anni non corrispondono al Codice corso.');
 
   const lock = LockService.getDocumentLock();
   lock.waitLock(15000);
@@ -251,7 +263,7 @@ function connectCourseFolder(workbook, sheet, row, columns, ui, manual) {
     // Rileggi riga e intestazioni dopo i prompt, che sospendono lo script.
     const currentColumns = courseColumns(sheet);
     const current = currentColumns && readCourseRow(sheet, row, currentColumns);
-    if (!current || current.key !== initial.key) {
+    if (!current || currentColumns.manualCode !== columns.manualCode || current.key !== initial.key) {
       throw new Error('La riga è cambiata. Seleziona di nuovo l’evento e riprova.');
     }
     const currentLinks = registeredCourseLinks(workbook, sheet);
@@ -274,35 +286,38 @@ function connectCourseFolder(workbook, sheet, row, columns, ui, manual) {
       const key = 'formazione.codice.' + (testing ? 'test.' : '') + prefix;
       let sequence = Number(props.getProperty(key)) || 0;
       currentLinks.forEach((_, existing) => {
-        if (existing.startsWith(prefix)) sequence = Math.max(sequence, Number(existing.slice(prefix.length)));
+        if (COURSE_CODE_PATTERN.test(existing) && existing.startsWith(prefix)) {
+          sequence = Math.max(sequence, Number(existing.slice(prefix.length)));
+        }
       });
       sequence++;
       code = prefix + String(sequence).padStart(3, '0');
       props.setProperty(key, String(sequence));
     }
 
+    const savedCode = columns.manualCode ? initial.codeText : code;
     if (!url) {
-      if (identity.route?.national && !period && !customParent) {
+      if (reuseManualCode || (identity.route?.national && !period && !customParent)) {
         throw new Error('Il collegamento del corso è cambiato. Riprova dalla riga selezionata.');
       }
       const root = customParent ? DriveApp.getFolderById(customParent) :
         findCalendarRoot(workbook.getId(), year, testing);
       if (root.isTrashed()) throw new Error('La cartella di destinazione è nel cestino.');
       const route = identity.route;
-      const segments = customParent ? [[code]] :
+      const segments = customParent ? [[savedCode]] :
         (route.national ? [[route.category], [period.label, 'Corso ' + period.label, period.shortLabel]] :
-          [[route.category], identity.names, ...(route.specialization ? [[route.specialization]] : []), [code]]);
+          [[route.category], identity.names, ...(route.specialization ? [[route.specialization]] : []), [savedCode]]);
       // Conserva il codice sulla riga anche se Drive richiede un nuovo tentativo.
-      sheet.getRange(row, currentColumns.code).setValue(code);
+      if (!columns.manualCode) sheet.getRange(row, currentColumns.code).setValue(savedCode);
       SpreadsheetApp.flush();
       url = segments.reduce((parent, names) => findOrCreateFolder(parent, names), root).getUrl();
-    } else {
-      sheet.getRange(row, currentColumns.code).setValue(code);
+    } else if (!columns.manualCode) {
+      sheet.getRange(row, currentColumns.code).setValue(savedCode);
     }
     sheet.getRange(row, currentColumns.link)
       .setRichTextValue(SpreadsheetApp.newRichTextValue().setText(url).setLinkUrl(url).build());
     SpreadsheetApp.flush();
-    workbook.toast('Cartella collegata al corso ' + code + '.', 'Formazione');
+    workbook.toast('Cartella collegata al corso ' + savedCode + '.', 'Formazione');
   } finally {
     lock.releaseLock();
   }
