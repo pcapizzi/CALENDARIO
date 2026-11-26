@@ -154,7 +154,11 @@ function courseIdentity(event, manual) {
   const label = normalize(event.course).split(/\s+[-–—]\s+/)[0].replace(/^BS\s*&\s*S$/, 'BSS');
   if (!label) throw new Error('Compila il tipo di corso o modulo.');
   const datedCourse = /^(II LIVELLO|III LIVELLO)\s+(\d{2,4}\s*[-–—/]\s*\d{2,4})$/.exec(label);
-  const route = COURSE_ROUTES[datedCourse ? datedCourse[1] : label === 'ESAME I LIVELLO' ? 'BSS' : label];
+  const level = /^LIV ([123])\s/.exec(label);
+  const levelRoutes = { '1': 'BSS', '2': 'II LIVELLO', '3': 'III LIVELLO' };
+  const routeKey = datedCourse ? datedCourse[1] :
+    level ? levelRoutes[level[1]] : label === 'ESAME I LIVELLO' ? 'BSS' : label;
+  const route = COURSE_ROUTES[routeKey];
   if (label === 'TUTOR' && !manual) {
     throw new Error('Scegli Tutor II livello oppure Tutor III livello.');
   }
