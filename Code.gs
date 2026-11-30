@@ -600,6 +600,7 @@ function initializeEventSpreadsheet(book, workbook, event, code) {
     activity.getRange(1, 1, rows.length, 4).setValues(rows);
   }
   const layout = eventActivityColumns(activity);
+  ensureEventActivityColors(activity, book.getSpreadsheetLocale());
   const header = activity.getRange(1, 1, 1, layout.width);
   header.setFontWeight('bold').setBackground('#e8eef5');
   activity.setFrozenRows(1);
@@ -666,6 +667,48 @@ function eventActivityColumns(sheet) {
   return { width, task, status, category: headers.indexOf('CATEGORIA') + 1 };
 }
 
+const ACTIVITY_COLOR_MARKER = 'Calendario Formazione: categoria';
+const ACTIVITY_BASE_COLORS = [["HOTEL","#d5eafa"],["CONVOCAZIONE","#d8efde"],["CONTRATTI","#e9ddf7"],["ALTRO","#fdebc2"]];
+const ACTIVITY_EXTRA_COLORS = ["#f9dce4","#fbe0c9","#dbefed","#e1e9f9","#eaf0ca","#eadff2","#f2eadf","#d9e8e5"];
+
+function eventCategoryColorRules(column, sep) {
+  const current = 'UPPER(TRIM($' + column + '2))';
+  const source = 'ARRAYFORMULA(UPPER(TRIM($' + column + '$2:$' + column + ')))';
+  const known = '"^(' + ACTIVITY_BASE_COLORS.map(([name]) => name).join('|') + ')$"';
+  const others = 'UNIQUE(FILTER(' + source + sep + source + '<>""' + sep +
+    'NOT(REGEXMATCH(' + source + sep + known + '))))';
+  const match = 'MOD(MATCH(' + current + sep + others + sep + '0)-1' + sep +
+    ACTIVITY_EXTRA_COLORS.length + ')';
+  const mark = '* (N("' + ACTIVITY_COLOR_MARKER + '")=0)';
+  const fixed = ACTIVITY_BASE_COLORS.map(([name, color]) => ({
+    formula: '=(' + current + '="' + name + '")' + mark + '>0', color,
+  }));
+  const custom = ACTIVITY_EXTRA_COLORS.map((color, i) => ({
+    formula: '=IF(' + current + '=""' + sep + 'FALSE' + sep + 'IFERROR((' + match + '=' + i + ')' +
+      mark + '>0' + sep + 'FALSE))',
+    color,
+  }));
+  return fixed.concat(custom);
+}
+
+function ensureEventActivityColors(activity, locale) {
+  const layout = eventActivityColumns(activity);
+  if (!layout.category) return;
+  const existing = activity.getConditionalFormatRules();
+  if (existing.some(rule => rule.getBooleanCondition()?.getCriteriaValues().some(
+    value => String(value).includes(ACTIVITY_COLOR_MARKER)))) return;
+  const headers = activity.getRange(1, 1, 1, layout.width).getDisplayValues()[0].map(normalize);
+  const tableWidth = Math.max(layout.category, layout.task, layout.status, headers.indexOf('NOTE') + 1);
+  if (activity.getMaxRows() <= 1) return;
+  const data = activity.getRange(2, 1, activity.getMaxRows() - 1, tableWidth);
+  const column = activity.getRange(1, layout.category).getA1Notation().slice(0, -1);
+  const sep = locale.toLowerCase().startsWith('it') ? ';' : ',';
+  const colors = eventCategoryColorRules(column, sep).map(({ formula, color }) =>
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(formula).setBackground(color)
+      .setRanges([data]).build());
+  activity.setConditionalFormatRules([...existing, ...colors]);
+}
+
 function activitySummaryLines(sheet) {
   const columns = eventActivityColumns(sheet);
   const lastRow = sheet.getLastRow();
@@ -724,7 +767,8 @@ function writeEventSummary(sheet, row, columns, book, requireExistingLink) {
     if (![contracts, expenses].every(Number.isFinite)) {
       throw new Error('Controlla i totali di contratti e spese nella scheda evento.');
     }
-    display = 'Contratti: ' + facultyEuro(contracts) + '\nSpese: ' + facultyEuro(expenses);
+    display = 'Contratti: ' + facultyEuro(contracts) + '\nSpese: ' + facultyEuro(expenses) +
+      '\nTOT: ' + facultyEuro(contracts + expenses);
   }
   if (expense.getValue() !== display) expense.setValue(display);
   if (typeof display === 'string') expense.setWrap(true);
@@ -868,6 +912,8 @@ function refreshEventSummaries(workbook, eventId, installCheckboxes, requestsOnl
           if (installCheckboxes) {
             eventIds.add(id);
             ensureEventRefreshCheckbox(book);
+            const activities = book.getSheetByName(EVENT_SHEETS.activities);
+            if (activities) ensureEventActivityColors(activities, book.getSpreadsheetLocale());
             const details = book.getSheetByName(EVENT_SHEETS.summary);
             if (details) ensureFacultyCosts(book, details.getRange('B5').getDisplayValue());
           }
