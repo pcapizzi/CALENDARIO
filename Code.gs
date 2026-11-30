@@ -79,7 +79,7 @@ function connectEventFolder(useCustomParent) {
     }
 
     // I prompt sospendono lo script. Prendi il lock solo dopo la risposta.
-    const lock = LockService.getDocumentLock();
+    const lock = LockService.getScriptLock();
     lock.waitLock(15000);
     try {
       const current = readEvent(sheet, rowNumber);
@@ -270,7 +270,7 @@ function connectCourseFolder(workbook, sheet, row, columns, ui, manual) {
   if (!alreadyLinked && !year) throw new Error('Compila Data inizio per individuare la cartella del corso.');
   if (!columns.manualCode && codeYear && year !== codeYear) throw new Error('Gli anni non corrispondono al Codice corso.');
 
-  const lock = LockService.getDocumentLock();
+  const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
     // Rileggi riga e intestazioni dopo i prompt, che sospendono lo script.
@@ -569,6 +569,7 @@ function setupEvent(workbook, calendar, row, columns, event, code, courseFolder)
   SpreadsheetApp.flush();
   if (activity.getNote().startsWith('evento:')) activity.clearNote();
   ensureEventSync(workbook);
+  addEventRefreshLink(eventBook, ScriptApp.getService().getUrl());
 }
 
 function readEventSetup(cell) {
@@ -729,29 +730,76 @@ function writeEventSummary(sheet, row, columns, book, requireExistingLink) {
 }
 
 function ensureEventSync(workbook) {
-  const properties = PropertiesService.getDocumentProperties();
-  properties.setProperty(EVENT_SYNC_CALENDAR, workbook.getId());
-  if (properties.getProperty(EVENT_SYNC_TRIGGER)) return;
+  const settings = PropertiesService.getScriptProperties();
+  const user = PropertiesService.getUserProperties();
+  settings.setProperty(EVENT_SYNC_CALENDAR, workbook.getId());
+  const owner = settings.getProperty(EVENT_SYNC_TRIGGER);
+  if (owner && owner !== user.getProperty(EVENT_SYNC_TRIGGER)) return;
   const existing = ScriptApp.getProjectTriggers().find(trigger => trigger.getHandlerFunction() === EVENT_SYNC_HANDLER);
   const trigger = existing || ScriptApp.newTrigger(EVENT_SYNC_HANDLER).timeBased().everyMinutes(15).create();
-  properties.setProperty(EVENT_SYNC_TRIGGER, trigger.getUniqueId());
+  const triggerId = trigger.getUniqueId();
+  user.setProperty(EVENT_SYNC_TRIGGER, triggerId);
+  settings.setProperty(EVENT_SYNC_TRIGGER, triggerId);
 }
 
 function aggiornaRiepiloghiEventi() {
   const workbook = SpreadsheetApp.getActiveSpreadsheet();
-  const result = refreshEventSummaries(workbook);
-  workbook.toast(result + ' schede aggiornate.', 'Formazione');
+  const count = refreshEventSummaries(workbook, '', true);
+  workbook.toast(count + ' schede aggiornate.', 'Formazione');
 }
 
 function aggiornaRiepiloghiEventiAutomatico() {
-  const id = PropertiesService.getDocumentProperties().getProperty(EVENT_SYNC_CALENDAR);
+  const id = PropertiesService.getScriptProperties().getProperty(EVENT_SYNC_CALENDAR) ||
+    PropertiesService.getDocumentProperties()?.getProperty(EVENT_SYNC_CALENDAR);
   if (id) refreshEventSummaries(SpreadsheetApp.openById(id));
 }
 
-function refreshEventSummaries(workbook) {
-  const lock = LockService.getDocumentLock();
+function addEventRefreshLink(book, serviceUrl) {
+  if (!serviceUrl) return;
+  const activity = book.getSheetByName(EVENT_SHEETS.activities);
+  if (!activity) return;
+  const marker = 'Aggiorna le spunte e il totale delle spese nel calendario centrale.';
+  const cell = activity.getRange('F1');
+  if (!cell.isBlank() && cell.getNote() !== marker) return;
+  const title = '↻ Aggiorna calendario';
+  const url = serviceUrl + '?evento=' + encodeURIComponent(book.getId());
+  const current = cell.getRichTextValue();
+  if (current?.getText() === title && current.getLinkUrl() === url && cell.getNote() === marker) return;
+  cell.setRichTextValue(SpreadsheetApp.newRichTextValue().setText(title).setLinkUrl(url).build())
+    .setBackground('#dbeafe').setFontWeight('bold').setHorizontalAlignment('center').setNote(marker);
+  if (activity.getColumnWidth(6) < 185) activity.setColumnWidth(6, 185);
+}
+
+function doGet(request) {
+  const id = request?.parameter?.evento || '';
+  if (!/^[\w-]{10,}$/.test(id)) {
+    return HtmlService.createHtmlOutput('<p>Apri il comando Aggiorna calendario dalla scheda evento.</p>');
+  }
+  return HtmlService.createHtmlOutput('<!doctype html><html lang="it"><meta charset="utf-8">' +
+    '<style>body{font:16px system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}' +
+    'button{font:inherit;padding:.7rem 1rem;cursor:pointer}</style>' +
+    '<h1>Aggiorna calendario</h1><p>Riporta le spunte e il totale delle spese della scheda evento nel calendario centrale.</p>' +
+    '<button id="update" type="button">Aggiorna ora</button><p id="status" role="status"></p>' +
+    '<script>const button=document.getElementById("update"), status=document.getElementById("status");' +
+    'button.addEventListener("click",()=>{button.disabled=true;status.textContent="Aggiornamento in corso…";' +
+    'google.script.run.withSuccessHandler(()=>{status.textContent="Calendario aggiornato."})' +
+    '.withFailureHandler(error=>{button.disabled=false;status.textContent=error.message})' +
+    '.aggiornaEventoDalWeb(' + JSON.stringify(id) + ');});</script></html>').setTitle('Aggiorna calendario');
+}
+
+function aggiornaEventoDalWeb(id) {
+  if (typeof id !== 'string' || !/^[\w-]{10,}$/.test(id)) throw new Error('Scheda evento non valida.');
+  const calendarId = PropertiesService.getScriptProperties().getProperty(EVENT_SYNC_CALENDAR);
+  if (!calendarId) throw new Error('Dal calendario esegui prima Formazione → Aggiorna riepiloghi eventi.');
+  const count = refreshEventSummaries(SpreadsheetApp.openById(calendarId), id);
+  if (!count) throw new Error('La scheda evento non è collegata a una riga del calendario.');
+}
+
+function refreshEventSummaries(workbook, eventId, installLinks) {
+  const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) throw new Error('Aggiornamento già in corso. Riprova tra poco.');
   try {
+    const serviceUrl = installLinks ? ScriptApp.getService().getUrl() : null;
     let count = 0;
     const failures = [];
     workbook.getSheets().forEach(sheet => {
@@ -761,16 +809,20 @@ function refreshEventSummaries(workbook) {
       const entries = sheet.getRange(2, columns.activity, lastRow - 1, 1).getRichTextValues();
       entries.forEach(([entry], index) => {
         const id = eventSpreadsheetId(entry?.getLinkUrl());
-        if (!id) return;
+        if (!id || (eventId && eventId !== id)) return;
         try {
-          const row = index + 2;
-          if (writeEventSummary(sheet, row, columns, SpreadsheetApp.openById(id), true)) count++;
+          const book = SpreadsheetApp.openById(id);
+          if (writeEventSummary(sheet, index + 2, columns, book, true)) {
+            count++;
+            addEventRefreshLink(book, serviceUrl);
+          }
         } catch (error) {
           failures.push(sheet.getName() + ' riga ' + (index + 2) + ': ' + error.message);
         }
       });
     });
     SpreadsheetApp.flush();
+    if (installLinks) ensureEventSync(workbook);
     if (failures.length) throw new Error(failures.slice(0, 5).join('\n'));
     return count;
   } finally {
