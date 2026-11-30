@@ -28,8 +28,6 @@ function onOpen() {
     .addItem('Crea cartella', 'creaCartella')
     .addItem('Crea cartella in un altro percorso', 'creaCartellaInAltroPercorso')
     .addItem('Aggiorna riepiloghi eventi', 'aggiornaRiepiloghiEventi')
-    .addSeparator()
-    .addItem('Verifica aggiornamento', 'verificaAggiornamentoCalendario')
     .addToUi();
 }
 
@@ -565,6 +563,7 @@ function setupEvent(workbook, calendar, row, columns, event, code, courseFolder)
     if (!stored) file.moveTo(moduleFolder);
   }
 
+  syncEventDates(calendar, row, columns, eventBook);
   writeEventSummary(calendar, row, columns, eventBook);
   SpreadsheetApp.flush();
   if (activity.getNote().startsWith('evento:')) activity.clearNote();
@@ -632,7 +631,8 @@ function initializeEventSpreadsheet(book, workbook, event, code) {
     if (cell.isBlank()) cell.setFormula(formula);
   });
   ensureFacultyCosts(book, event.course);
-  summary.getRange(7, 2, 2, 1).setNumberFormat('dd/mm/yyyy');
+  summary.getRange(7, 2, 2, 1).setNumberFormat('dd/mm/yyyy')
+    .setNote('Modifica questa data nel calendario centrale per aggiornare durata e compensi.');
   SpreadsheetApp.flush();
 }
 
@@ -741,6 +741,25 @@ function eventSpreadsheetId(url) {
   return match ? match[1] : null;
 }
 
+function syncEventDates(calendar, row, columns, book) {
+  if (!columns.start || !columns.end) return;
+  const firstColumn = Math.min(columns.start, columns.end);
+  const width = Math.abs(columns.start - columns.end) + 1;
+  const [values] = calendar.getRange(row, firstColumn, 1, width).getValues();
+  const start = values[columns.start - firstColumn];
+  const end = values[columns.end - firstColumn];
+  if (!isDate(start) || !isDate(end) || end < start) return;
+  const summary = book.getSheetByName(EVENT_SHEETS.summary);
+  if (!summary) return;
+  const dates = summary.getRange('B7:B8');
+  const [[previousStart], [previousEnd]] = dates.getValues();
+  if (!isDate(previousStart) || !isDate(previousEnd) ||
+      previousStart.getTime() !== start.getTime() || previousEnd.getTime() !== end.getTime()) {
+    dates.setValues([[start], [end]]).setNumberFormat('dd/mm/yyyy');
+    SpreadsheetApp.flush();
+  }
+}
+
 function writeEventSummary(sheet, row, columns, book, requireExistingLink) {
   const summary = book.getSheetByName(EVENT_SHEETS.summary);
   if (!summary) throw new Error('Nella scheda evento manca il foglio Riepilogo.');
@@ -780,7 +799,7 @@ const EVENT_TRIGGER_LIMIT = 20;
 const EVENT_LAST_FULL_REFRESH = 'formazione.eventi.ultimoRiepilogo';
 const EVENT_REFRESH_MARKER = 'Aggiorna le spunte e il totale delle spese nel calendario centrale.';
 
-function ensureEventSync(workbook, eventIds) {
+function ensureEventSync(workbook, eventIds, reconcile) {
   const settings = PropertiesService.getScriptProperties();
   const user = PropertiesService.getUserProperties();
   settings.setProperty(EVENT_SYNC_CALENDAR, workbook.getId());
@@ -792,12 +811,24 @@ function ensureEventSync(workbook, eventIds) {
   const triggerId = trigger.getUniqueId();
   user.setProperty(EVENT_SYNC_TRIGGER, triggerId);
   settings.setProperty(EVENT_SYNC_TRIGGER, triggerId);
-  const oldTimers = triggers.filter(item => item.getHandlerFunction() === EVENT_SYNC_HANDLER);
-  oldTimers.forEach(item => ScriptApp.deleteTrigger(item));
-  const installed = new Set(triggers
-    .filter(item => item.getHandlerFunction() === EVENT_EDIT_HANDLER)
-    .map(item => item.getTriggerSourceId()));
-  let slots = EVENT_TRIGGER_LIMIT - triggers.length + oldTimers.length - (existing ? 0 : 1);
+  const installed = new Set();
+  let removed = 0;
+  triggers.forEach(item => {
+    const handler = item.getHandlerFunction();
+    if (handler === EVENT_SYNC_HANDLER) {
+      ScriptApp.deleteTrigger(item);
+      removed++;
+    } else if (handler === EVENT_EDIT_HANDLER) {
+      const sourceId = item.getTriggerSourceId();
+      if ((reconcile && !eventIds.has(sourceId)) || installed.has(sourceId)) {
+        ScriptApp.deleteTrigger(item);
+        removed++;
+      } else {
+        installed.add(sourceId);
+      }
+    }
+  });
+  let slots = EVENT_TRIGGER_LIMIT - triggers.length + removed - (existing ? 0 : 1);
   for (const id of eventIds) {
     if (installed.has(id)) continue;
     if (slots < 1) break;
@@ -903,16 +934,17 @@ function refreshEventSummaries(workbook, eventId, prepareSheets) {
       entries.forEach(([entry], index) => {
         const id = eventSpreadsheetId(entry?.getLinkUrl());
         if (!id || (eventId && eventId !== id)) return;
+        if (prepareSheets) eventIds.add(id);
         try {
           const book = SpreadsheetApp.openById(id);
           if (prepareSheets) {
-            eventIds.add(id);
             removeEventRefreshCheckbox(book);
             const activities = book.getSheetByName(EVENT_SHEETS.activities);
             if (activities) ensureEventActivityColors(activities, book.getSpreadsheetLocale());
             const details = book.getSheetByName(EVENT_SHEETS.summary);
             if (details) ensureFacultyCosts(book, details.getRange('B5').getDisplayValue());
           }
+          syncEventDates(sheet, index + 2, columns, book);
           if (writeEventSummary(sheet, index + 2, columns, book, true)) count++;
         } catch (error) {
           failures.push(sheet.getName() + ' riga ' + (index + 2) + ': ' + error.message);
@@ -920,7 +952,7 @@ function refreshEventSummaries(workbook, eventId, prepareSheets) {
       });
     });
     SpreadsheetApp.flush();
-    if (prepareSheets) ensureEventSync(workbook, eventIds);
+    if (prepareSheets) ensureEventSync(workbook, eventIds, true);
     if (failures.length) throw new Error(failures.slice(0, 5).join('\n'));
     return count;
   } finally {
