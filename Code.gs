@@ -511,6 +511,17 @@ const EVENT_SYNC_HANDLER = 'aggiornaRiepiloghiEventiAutomatico';
 const EVENT_SYNC_CALENDAR = 'formazione.eventi.calendario';
 const EVENT_SYNC_TRIGGER = 'formazione.eventi.trigger';
 const EVENT_SHEETS = { activities: 'Attività', expenses: 'Spese', summary: 'Riepilogo' };
+const ACTIVITY_MODELS_SHEET = 'Modelli attività';
+const DEFAULT_ACTIVITY_MODEL = [
+  ['Tutti', 'Hotel', 'Richiesta disponibilità'],
+  ['Tutti', 'Hotel', 'Conferma'],
+  ['Tutti', 'Hotel', 'Pagamento anticipo'],
+  ['Tutti', 'Hotel', 'Richiesta RIF'],
+  ['Tutti', 'Hotel', 'Ricevuta fattura'],
+  ['Tutti', 'Convocazione', 'Invio convocazione'],
+  ['Tutti', 'Contratti', 'Compilazione scheda adempimento'],
+  ['Tutti', 'Contratti', 'Invio a Motta'],
+];
 const EURO_FORMAT = '"€" #,##0.00';
 
 function setupEvent(workbook, calendar, row, columns, event, code, courseFolder) {
@@ -580,9 +591,22 @@ function initializeEventSpreadsheet(book, workbook, event, code) {
   const summary = book.getSheetByName(EVENT_SHEETS.summary) || book.insertSheet(EVENT_SHEETS.summary);
 
   if (!activity.getLastRow()) {
-    eventTableHeader(activity, ['Attività', 'Completata', 'Note'], [360, 112, 340]);
+    const tasks = activityDefaults(workbook, event.course);
+    const rows = [['Categoria', 'Attività', 'Completata', 'Note'],
+      ...tasks.map(([category, task]) => [safeCellText(category), safeCellText(task), false, ''])];
+    if (rows.length > activity.getMaxRows()) {
+      activity.insertRowsAfter(activity.getMaxRows(), rows.length - activity.getMaxRows());
+    }
+    activity.getRange(1, 1, rows.length, 4).setValues(rows);
   }
-  activity.getRange(2, 2, activity.getMaxRows() - 1, 1).setDataValidation(
+  const layout = eventActivityColumns(activity);
+  const header = activity.getRange(1, 1, 1, layout.width);
+  header.setFontWeight('bold').setBackground('#e8eef5');
+  activity.setFrozenRows(1);
+  if (layout.category) activity.setColumnWidth(layout.category, 150);
+  activity.setColumnWidth(layout.task, 360);
+  activity.setColumnWidth(layout.status, 112);
+  activity.getRange(2, layout.status, activity.getMaxRows() - 1, 1).setDataValidation(
     SpreadsheetApp.newDataValidation().requireCheckbox().setAllowInvalid(false).build());
   if (!expenses.getLastRow()) {
     eventTableHeader(expenses, ['Importo', 'Descrizione', 'Impegno', 'RIF', 'Note', 'Tipo di pagamento'],
@@ -600,10 +624,14 @@ function initializeEventSpreadsheet(book, workbook, event, code) {
       ['Zona', safeCellText(event.zone)], ['Sede o modalità', safeCellText(event.location)],
     ]);
   }
+  const taskColumn = activity.getRange(1, layout.task).getA1Notation().slice(0, -1);
+  const statusColumn = activity.getRange(1, layout.status).getA1Notation().slice(0, -1);
+  const tasks = "'Attività'!" + taskColumn + '2:' + taskColumn;
+  const statuses = "'Attività'!" + statusColumn + '2:' + statusColumn;
   const formulas = [
     '=SUM(Spese!A2:A)',
-    `=SUMPRODUCT(--('Attività'!A2:A<>""))`,
-    `=SUMPRODUCT(('Attività'!A2:A<>"")*('Attività'!B2:B=TRUE))`,
+    `=SUMPRODUCT(--(LEN(TRIM(${tasks}))>0))`,
+    `=SUMPRODUCT((LEN(TRIM(${tasks}))>0)*(${statuses}=TRUE))`,
   ];
   formulas.forEach((formula, index) => {
     const cell = summary.getRange(index + 2, 2);
@@ -612,6 +640,52 @@ function initializeEventSpreadsheet(book, workbook, event, code) {
   summary.getRange(2, 2).setNumberFormat(EURO_FORMAT);
   summary.getRange(7, 2, 2, 1).setNumberFormat('dd/mm/yyyy');
   SpreadsheetApp.flush();
+}
+
+function activityDefaults(workbook, module) {
+  const model = workbook.getSheetByName(ACTIVITY_MODELS_SHEET) || workbook.insertSheet(ACTIVITY_MODELS_SHEET);
+  if (!model.getLastRow()) {
+    const rows = [['Modulo', 'Categoria', 'Attività'], ...DEFAULT_ACTIVITY_MODEL];
+    model.getRange(1, 1, rows.length, 3).setValues(rows);
+    eventTableHeader(model, rows[0], [230, 170, 320]);
+    model.getRange(1, 1).setNote(
+      'Tutti indica il modello comune. Il nome esatto di un modulo definisce un modello specifico. ' +
+      'LIV 1 BSS e LIV 1 MDG partono vuoti, salvo un modello specifico.');
+  }
+  const size = model.getLastRow() - 1;
+  if (size < 1) return [];
+  const key = normalize(module);
+  const rows = model.getRange(2, 1, size, 3).getDisplayValues()
+    .filter(([, category, task]) => category.trim() && task.trim());
+  const specific = rows.filter(([name]) => normalize(name) === key);
+  const excluded = /^(?:LIV 1 )?(?:BSS|BS\s*&\s*S|MDG)$/.test(key);
+  const selected = specific.length || excluded ? specific : rows.filter(([name]) => normalize(name) === 'TUTTI');
+  return selected.map(([, category, task]) => [category.trim(), task.trim()]);
+}
+
+function eventActivityColumns(sheet) {
+  const width = sheet.getLastColumn();
+  const headers = width ? sheet.getRange(1, 1, 1, width).getDisplayValues()[0].map(normalize) : [];
+  const task = headers.indexOf('ATTIVITÀ') + 1;
+  const status = headers.indexOf('COMPLETATA') + 1;
+  if (!task || !status) throw new Error('Nel foglio Attività servono le colonne Attività e Completata.');
+  return { width, task, status, category: headers.indexOf('CATEGORIA') + 1 };
+}
+
+function activitySummaryLines(sheet) {
+  const columns = eventActivityColumns(sheet);
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+  const grouped = new Map();
+  sheet.getRange(2, 1, lastRow - 1, columns.width).getValues().forEach(row => {
+    if (!String(row[columns.task - 1]).trim()) return;
+    const category = String(columns.category ? row[columns.category - 1] : '').trim()
+      .replace(/\s+/g, ' ') || 'Altro';
+    const key = normalize(category);
+    if (!grouped.has(key)) grouped.set(key, { category, icons: [] });
+    grouped.get(key).icons.push(row[columns.status - 1] === true ? '☑' : '☐');
+  });
+  return [...grouped.values()].map(({ category, icons }) => category + ' · ' + icons.join(' '));
 }
 
 function safeCellText(value) {
@@ -634,17 +708,20 @@ function eventSpreadsheetId(url) {
 function writeEventSummary(sheet, row, columns, book, requireExistingLink) {
   const summary = book.getSheetByName(EVENT_SHEETS.summary);
   if (!summary) throw new Error('Nella scheda evento manca il foglio Riepilogo.');
-  const [[total], [tasks], [completed]] = summary.getRange('B2:B4').getValues();
-  if (![total, tasks, completed].every(Number.isFinite)) {
-    throw new Error('Controlla le formule del foglio Riepilogo nella scheda evento.');
+  const total = summary.getRange('B2').getValue();
+  if (!Number.isFinite(total)) {
+    throw new Error('Controlla il totale spese nel foglio Riepilogo della scheda evento.');
   }
+  const activity = book.getSheetByName(EVENT_SHEETS.activities);
+  if (!activity) throw new Error('Nella scheda evento manca il foglio Attività.');
   const cell = sheet.getRange(row, columns.activity);
-  const label = tasks ? 'Scheda evento · ' + completed + '/' + tasks : 'Scheda evento';
-  const url = book.getUrl();
+  const lines = activitySummaryLines(activity);
+  const label = lines.length ? lines.join('\n') : 'Scheda evento';
+  const url = book.getUrl().split('#')[0] + '#gid=' + activity.getSheetId();
   const current = cell.getRichTextValue();
   if (requireExistingLink && eventSpreadsheetId(current?.getLinkUrl()) !== book.getId()) return false;
   if (current?.getText() !== label || current?.getLinkUrl() !== url) {
-    cell.setRichTextValue(SpreadsheetApp.newRichTextValue().setText(label).setLinkUrl(url).build());
+    cell.setRichTextValue(SpreadsheetApp.newRichTextValue().setText(label).setLinkUrl(url).build()).setWrap(true);
   }
   const expense = sheet.getRange(row, columns.expenses);
   if (expense.getValue() !== total) expense.setValue(total);
