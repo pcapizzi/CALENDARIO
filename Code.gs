@@ -569,7 +569,7 @@ function setupEvent(workbook, calendar, row, columns, event, code, courseFolder)
   SpreadsheetApp.flush();
   if (activity.getNote().startsWith('evento:')) activity.clearNote();
   ensureEventSync(workbook);
-  addEventRefreshLink(eventBook, ScriptApp.getService().getUrl());
+  ensureEventRefreshCheckbox(eventBook);
 }
 
 function readEventSetup(cell) {
@@ -729,17 +729,24 @@ function writeEventSummary(sheet, row, columns, book, requireExistingLink) {
   return true;
 }
 
+const EVENT_REQUEST_HANDLER = 'aggiornaRichiesteEventiAutomatico';
+const EVENT_LAST_FULL_REFRESH = 'formazione.eventi.ultimoRiepilogo';
+const EVENT_REFRESH_MARKER = 'Aggiorna le spunte e il totale delle spese nel calendario centrale.';
+
 function ensureEventSync(workbook) {
   const settings = PropertiesService.getScriptProperties();
   const user = PropertiesService.getUserProperties();
   settings.setProperty(EVENT_SYNC_CALENDAR, workbook.getId());
   const owner = settings.getProperty(EVENT_SYNC_TRIGGER);
   if (owner && owner !== user.getProperty(EVENT_SYNC_TRIGGER)) return;
-  const existing = ScriptApp.getProjectTriggers().find(trigger => trigger.getHandlerFunction() === EVENT_SYNC_HANDLER);
-  const trigger = existing || ScriptApp.newTrigger(EVENT_SYNC_HANDLER).timeBased().everyMinutes(15).create();
+  const triggers = ScriptApp.getProjectTriggers();
+  const existing = triggers.find(trigger => trigger.getHandlerFunction() === EVENT_REQUEST_HANDLER);
+  const trigger = existing || ScriptApp.newTrigger(EVENT_REQUEST_HANDLER).timeBased().everyMinutes(1).create();
   const triggerId = trigger.getUniqueId();
   user.setProperty(EVENT_SYNC_TRIGGER, triggerId);
   settings.setProperty(EVENT_SYNC_TRIGGER, triggerId);
+  triggers.filter(item => item.getHandlerFunction() === EVENT_SYNC_HANDLER)
+    .forEach(item => ScriptApp.deleteTrigger(item));
 }
 
 function aggiornaRiepiloghiEventi() {
@@ -754,19 +761,30 @@ function aggiornaRiepiloghiEventiAutomatico() {
   if (id) refreshEventSummaries(SpreadsheetApp.openById(id));
 }
 
-function addEventRefreshLink(book, serviceUrl) {
-  if (!serviceUrl) return;
+function aggiornaRichiesteEventiAutomatico() {
+  const settings = PropertiesService.getScriptProperties();
+  const id = settings.getProperty(EVENT_SYNC_CALENDAR);
+  if (!id) return;
+  const now = Date.now();
+  const full = now - Number(settings.getProperty(EVENT_LAST_FULL_REFRESH) || 0) >= 15 * 60 * 1000;
+  refreshEventSummaries(SpreadsheetApp.openById(id), '', false, !full);
+  if (full) settings.setProperty(EVENT_LAST_FULL_REFRESH, String(now));
+}
+
+function ensureEventRefreshCheckbox(book) {
   const activity = book.getSheetByName(EVENT_SHEETS.activities);
   if (!activity) return;
-  const marker = 'Aggiorna le spunte e il totale delle spese nel calendario centrale.';
-  const cell = activity.getRange('F1');
-  if (!cell.isBlank() && cell.getNote() !== marker) return;
-  const title = '↻ Salva e aggiorna';
-  const url = serviceUrl + '?evento=' + encodeURIComponent(book.getId()) + '&azione=salva';
-  const current = cell.getRichTextValue();
-  if (current?.getText() === title && current.getLinkUrl() === url && cell.getNote() === marker) return;
-  cell.setRichTextValue(SpreadsheetApp.newRichTextValue().setText(title).setLinkUrl(url).build())
-    .setBackground('#dbeafe').setFontWeight('bold').setHorizontalAlignment('center').setNote(marker);
+  const label = activity.getRange('F1');
+  const check = activity.getRange('G1');
+  if ((!label.isBlank() && label.getNote() !== EVENT_REFRESH_MARKER) ||
+      (!check.isBlank() && check.getNote() !== EVENT_REFRESH_MARKER)) return;
+  if (check.getNote() !== EVENT_REFRESH_MARKER || check.isChecked() === null) {
+    check.insertCheckboxes().setNote(EVENT_REFRESH_MARKER);
+  }
+  if (label.getValue() !== 'Salva e aggiorna →' || label.getRichTextValue()?.getLinkUrl()) {
+    label.setValue('Salva e aggiorna →').setBackground('#dbeafe').setFontWeight('bold')
+      .setHorizontalAlignment('center').setNote(EVENT_REFRESH_MARKER);
+  }
   if (activity.getColumnWidth(6) < 185) activity.setColumnWidth(6, 185);
 }
 
@@ -798,11 +816,12 @@ function aggiornaEventoDalWeb(id) {
   if (!count) throw new Error('La scheda evento non è collegata a una riga del calendario.');
 }
 
-function refreshEventSummaries(workbook, eventId, installLinks) {
+function refreshEventSummaries(workbook, eventId, installCheckboxes, requestsOnly) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) throw new Error('Aggiornamento già in corso. Riprova tra poco.');
   try {
-    const serviceUrl = installLinks ? ScriptApp.getService().getUrl() : null;
+    const completedRequests = new Map();
+    const failedRequests = new Set();
     let count = 0;
     const failures = [];
     workbook.getSheets().forEach(sheet => {
@@ -815,17 +834,26 @@ function refreshEventSummaries(workbook, eventId, installLinks) {
         if (!id || (eventId && eventId !== id)) return;
         try {
           const book = SpreadsheetApp.openById(id);
+          if (installCheckboxes) ensureEventRefreshCheckbox(book);
+          const check = book.getSheetByName(EVENT_SHEETS.activities)?.getRange('G1');
+          const requested = check?.getNote() === EVENT_REFRESH_MARKER && check.isChecked() === true;
+          if (requestsOnly && !requested) return;
           if (writeEventSummary(sheet, index + 2, columns, book, true)) {
             count++;
-            addEventRefreshLink(book, serviceUrl);
+            if (requested) completedRequests.set(id, check);
           }
         } catch (error) {
+          failedRequests.add(id);
           failures.push(sheet.getName() + ' riga ' + (index + 2) + ': ' + error.message);
         }
       });
     });
     SpreadsheetApp.flush();
-    if (installLinks) ensureEventSync(workbook);
+    completedRequests.forEach((check, id) => {
+      if (!failedRequests.has(id)) check.uncheck();
+    });
+    SpreadsheetApp.flush();
+    if (installCheckboxes) ensureEventSync(workbook);
     if (failures.length) throw new Error(failures.slice(0, 5).join('\n'));
     return count;
   } finally {
