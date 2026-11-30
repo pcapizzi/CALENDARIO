@@ -761,8 +761,8 @@ function addEventRefreshLink(book, serviceUrl) {
   const marker = 'Aggiorna le spunte e il totale delle spese nel calendario centrale.';
   const cell = activity.getRange('F1');
   if (!cell.isBlank() && cell.getNote() !== marker) return;
-  const title = '↻ Aggiorna calendario';
-  const url = serviceUrl + '?evento=' + encodeURIComponent(book.getId());
+  const title = '↻ Salva e aggiorna';
+  const url = serviceUrl + '?evento=' + encodeURIComponent(book.getId()) + '&azione=salva';
   const current = cell.getRichTextValue();
   if (current?.getText() === title && current.getLinkUrl() === url && cell.getNote() === marker) return;
   cell.setRichTextValue(SpreadsheetApp.newRichTextValue().setText(title).setLinkUrl(url).build())
@@ -773,18 +773,21 @@ function addEventRefreshLink(book, serviceUrl) {
 function doGet(request) {
   const id = request?.parameter?.evento || '';
   if (!/^[\w-]{10,}$/.test(id)) {
-    return HtmlService.createHtmlOutput('<p>Apri il comando Aggiorna calendario dalla scheda evento.</p>');
+    return HtmlService.createHtmlOutput('<p>Apri il comando Salva e aggiorna dalla scheda evento.</p>');
   }
+  const updateOnOpen = request?.parameter?.azione === 'salva';
   return HtmlService.createHtmlOutput('<!doctype html><html lang="it"><meta charset="utf-8">' +
     '<style>body{font:16px system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}' +
     'button{font:inherit;padding:.7rem 1rem;cursor:pointer}</style>' +
-    '<h1>Aggiorna calendario</h1><p>Riporta le spunte e il totale delle spese della scheda evento nel calendario centrale.</p>' +
+    '<h1>Salva e aggiorna</h1><p>Riporta le spunte e il totale delle spese della scheda evento nel calendario centrale.</p>' +
     '<button id="update" type="button">Aggiorna ora</button><p id="status" role="status"></p>' +
     '<script>const button=document.getElementById("update"), status=document.getElementById("status");' +
-    'button.addEventListener("click",()=>{button.disabled=true;status.textContent="Aggiornamento in corso…";' +
-    'google.script.run.withSuccessHandler(()=>{status.textContent="Calendario aggiornato."})' +
-    '.withFailureHandler(error=>{button.disabled=false;status.textContent=error.message})' +
-    '.aggiornaEventoDalWeb(' + JSON.stringify(id) + ');});</script></html>').setTitle('Aggiorna calendario');
+    'function aggiorna(){button.hidden=true;status.textContent="Aggiornamento in corso…";' +
+    'google.script.run.withSuccessHandler(()=>{status.textContent="Calendario aggiornato. Puoi tornare alla scheda evento."})' +
+    '.withFailureHandler(error=>{button.hidden=false;button.textContent="Riprova";status.textContent=error.message})' +
+    '.aggiornaEventoDalWeb(' + JSON.stringify(id) + ');}' +
+    'button.addEventListener("click",aggiorna);' +
+    (updateOnOpen ? 'aggiorna();' : '') + '</script></html>').setTitle('Salva e aggiorna');
 }
 
 function aggiornaEventoDalWeb(id) {
