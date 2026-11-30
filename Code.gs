@@ -510,7 +510,7 @@ function normalize(value) {
 const EVENT_SYNC_HANDLER = 'aggiornaRiepiloghiEventiAutomatico';
 const EVENT_SYNC_CALENDAR = 'formazione.eventi.calendario';
 const EVENT_SYNC_TRIGGER = 'formazione.eventi.trigger';
-const EVENT_SHEETS = { activities: 'Attività', expenses: 'Spese', summary: 'Riepilogo' };
+const EVENT_SHEETS = { activities: 'Attività', expenses: 'Spese docenti', summary: 'Riepilogo' };
 const ACTIVITY_MODELS_SHEET = 'Modelli attività';
 const DEFAULT_ACTIVITY_MODEL = [
   ['Tutti', 'Hotel', 'Richiesta disponibilità'],
@@ -588,7 +588,6 @@ function initializeEventSpreadsheet(book, workbook, event, code) {
   const activity = book.getSheetByName(EVENT_SHEETS.activities) ||
     (book.getSheets().length === 1 && book.getSheets()[0].getLastRow() === 0
       ? book.getSheets()[0].setName(EVENT_SHEETS.activities) : book.insertSheet(EVENT_SHEETS.activities));
-  const expenses = book.getSheetByName(EVENT_SHEETS.expenses) || book.insertSheet(EVENT_SHEETS.expenses);
   const summary = book.getSheetByName(EVENT_SHEETS.summary) || book.insertSheet(EVENT_SHEETS.summary);
 
   if (!activity.getLastRow()) {
@@ -609,11 +608,6 @@ function initializeEventSpreadsheet(book, workbook, event, code) {
   activity.setColumnWidth(layout.status, 112);
   activity.getRange(2, layout.status, activity.getMaxRows() - 1, 1).setDataValidation(
     SpreadsheetApp.newDataValidation().requireCheckbox().setAllowInvalid(false).build());
-  if (!expenses.getLastRow()) {
-    eventTableHeader(expenses, ['Importo', 'Descrizione', 'Impegno', 'RIF', 'Note', 'Tipo di pagamento'],
-      [115, 290, 125, 112, 265, 175]);
-  }
-  expenses.getRange(2, 1, expenses.getMaxRows() - 1, 1).setNumberFormat(EURO_FORMAT);
   if (!summary.getLastRow()) {
     eventTableHeader(summary, ['Riepilogo evento', 'Valore'], [180, 350]);
   }
@@ -630,15 +624,14 @@ function initializeEventSpreadsheet(book, workbook, event, code) {
   const tasks = "'Attività'!" + taskColumn + '2:' + taskColumn;
   const statuses = "'Attività'!" + statusColumn + '2:' + statusColumn;
   const formulas = [
-    '=SUM(Spese!A2:A)',
     `=SUMPRODUCT(--(LEN(TRIM(${tasks}))>0))`,
     `=SUMPRODUCT((LEN(TRIM(${tasks}))>0)*(${statuses}=TRUE))`,
   ];
   formulas.forEach((formula, index) => {
-    const cell = summary.getRange(index + 2, 2);
+    const cell = summary.getRange(index + 3, 2);
     if (cell.isBlank()) cell.setFormula(formula);
   });
-  summary.getRange(2, 2).setNumberFormat(EURO_FORMAT);
+  ensureFacultyCosts(book, event.course);
   summary.getRange(7, 2, 2, 1).setNumberFormat('dd/mm/yyyy');
   SpreadsheetApp.flush();
 }
@@ -725,7 +718,16 @@ function writeEventSummary(sheet, row, columns, book, requireExistingLink) {
     cell.setRichTextValue(SpreadsheetApp.newRichTextValue().setText(label).setLinkUrl(url).build()).setWrap(true);
   }
   const expense = sheet.getRange(row, columns.expenses);
-  if (expense.getValue() !== total) expense.setValue(total);
+  let display = total;
+  if (book.getSheetByName(EVENT_SHEETS.expenses)) {
+    const [[contracts], [expenses]] = summary.getRange('B11:B12').getValues();
+    if (![contracts, expenses].every(Number.isFinite)) {
+      throw new Error('Controlla i totali di contratti e spese nella scheda evento.');
+    }
+    display = 'Contratti: ' + facultyEuro(contracts) + '\nSpese: ' + facultyEuro(expenses);
+  }
+  if (expense.getValue() !== display) expense.setValue(display);
+  if (typeof display === 'string') expense.setWrap(true);
   return true;
 }
 
@@ -770,7 +772,7 @@ function ensureEventSync(workbook, eventIds) {
 function aggiornaSuModificaSchedaEvento(event) {
   if (!event?.range || !event.source) return;
   const tab = event.range.getSheet().getName();
-  if (tab !== EVENT_SHEETS.activities && tab !== EVENT_SHEETS.expenses) return;
+  if (![EVENT_SHEETS.activities, EVENT_SHEETS.expenses, 'Spese', 'Spese precedenti'].includes(tab)) return;
   const calendarId = PropertiesService.getScriptProperties().getProperty(EVENT_SYNC_CALENDAR);
   if (!calendarId) return;
   SpreadsheetApp.flush();
@@ -866,6 +868,8 @@ function refreshEventSummaries(workbook, eventId, installCheckboxes, requestsOnl
           if (installCheckboxes) {
             eventIds.add(id);
             ensureEventRefreshCheckbox(book);
+            const details = book.getSheetByName(EVENT_SHEETS.summary);
+            if (details) ensureFacultyCosts(book, details.getRange('B5').getDisplayValue());
           }
           const check = book.getSheetByName(EVENT_SHEETS.activities)?.getRange('G1');
           const requested = check?.getNote() === EVENT_REFRESH_MARKER && check.isChecked() === true;
@@ -892,3 +896,119 @@ function refreshEventSummaries(workbook, eventId, installCheckboxes, requestsOnl
     lock.releaseLock();
   }
 }
+
+function facultyExpenseFormulas(row, sep) {
+  const present = 'AND(A' + row + '<>""' + sep + 'B' + row + '<>"")';
+  const choose = (condition, value) => '=IF(' + condition + sep + value + sep + '"")';
+  const guests = 'COUNTIFS($A$2:A' + row + sep + '"<>"' + sep + '$B$2:B' + row + sep +
+    '"<>"' + sep + '$H$2:H' + row + sep + 'TRUE)';
+  const hotelCents = 'ROUND($M$2*100' + sep + '0)';
+  const quota = '(QUOTIENT(' + hotelCents + sep + '$M$4)+N(' + guests +
+    '<=MOD(' + hotelCents + sep + '$M$4)))/100';
+  const rank = 'COUNTIFS($A$2:A' + row + sep + '"<>"' + sep + '$B$2:B' + row + sep + '"<>")';
+  const otherCents = 'ROUND($M$8*100' + sep + '0)';
+  const otherQuota = '(QUOTIENT(' + otherCents + sep + '$M$9)+N(' + rank +
+    '<=MOD(' + otherCents + sep + '$M$9)))/100';
+  return {
+    other: choose(present + '*($M$9>0)*($M$8>0)', otherQuota),
+    role: choose(present, '"Docente"'),
+    contract: choose(present + '*($M$3>0)', '$M$3*100'),
+    hotel: choose(present + '*(H' + row + '=TRUE)*($M$4>0)*ISNUMBER($M$2)', quota),
+  };
+}
+
+function facultyPanelFormulas(sep) {
+  return [
+    "=IF(COUNT('Riepilogo'!B7:B8)=2" + sep + "MAX(0" + sep +
+      "INT('Riepilogo'!B8)-INT('Riepilogo'!B7)+1)" + sep + '"")',
+    '=COUNTIFS(A2:A' + sep + '"<>"' + sep + 'B2:B' + sep + '"<>"' + sep + 'H2:H' + sep + 'TRUE)',
+    '=SUM(E2:E)',
+    '=SUM(F2:F)',
+    '=SUM(M2+M6+SUM(M11:M))',
+    '=SUMIF(N11:N' + sep + 'TRUE' + sep + 'M11:M)',
+    '=COUNTIFS(A2:A' + sep + '"<>"' + sep + 'B2:B' + sep + '"<>")',
+  ];
+}
+
+
+const FACULTY_EXPENSE_HEADERS = ["Nome","Cognome","Zona","Ruolo","Compenso contratto","Importo rimborso","Inviato in amministrazione il","Hotel prenotato","Quota hotel","Quota altre spese"];
+const FACULTY_EXPENSE_WIDTHS = [145,151,82,149,154,150,219,123,125,150];
+const FACULTY_EXPENSE_ROLES = ["Presidente","Coordinatore","Terzo Membro"];
+const FACULTY_EXPENSE_PANEL = ["Riepilogo spese","Totale hotel","Giorni del corso","Docenti con hotel","Totale contratti","Totale rimborsi","Totale spese (esclusi contratti)","Altre spese da ripartire","Docenti in elenco"];
+const FACULTY_EXTRA_HEADERS = ["Descrizione altra spesa","Importo","Ripartire tra i docenti"];
+
+function ensureFacultyCosts(book, moduleName) {
+  const summary = book.getSheetByName(EVENT_SHEETS.summary);
+  let faculty = book.getSheetByName(EVENT_SHEETS.expenses);
+  const old = book.getSheetByName('Spese');
+  if (!faculty && old && old.getLastRow() <= 1) faculty = old.setName(EVENT_SHEETS.expenses);
+  faculty = faculty || book.insertSheet(EVENT_SHEETS.expenses);
+  if (old && old.getSheetId() !== faculty.getSheetId()) {
+    if (!book.getSheetByName('Spese precedenti')) old.setName('Spese precedenti');
+    if (!old.isSheetHidden()) old.hideSheet();
+  }
+
+  const marker = faculty.getRange('L1');
+  if (marker.getNote() !== 'Spese docenti v2') {
+    const sep = book.getSpreadsheetLocale().toLowerCase().startsWith('it') ? ';' : ',';
+    const rows = faculty.getMaxRows() - 1;
+    const mds = normalize(moduleName) === 'LIV 1 MDS' || normalize(moduleName) === 'MDS';
+    eventTableHeader(faculty, FACULTY_EXPENSE_HEADERS, FACULTY_EXPENSE_WIDTHS);
+    faculty.getRange('L1:L9').setValues(FACULTY_EXPENSE_PANEL.map(label => [label]));
+    faculty.getRange('L10:N10').setValues([FACULTY_EXTRA_HEADERS]).setFontWeight('bold').setBackground('#e8eef5');
+    faculty.getRange('L1:M1').setFontWeight('bold').setBackground('#e8eef5');
+    faculty.setColumnWidth(11, 24);
+    faculty.setColumnWidth(12, 240);
+    faculty.setColumnWidth(13, 130);
+    faculty.setColumnWidth(14, 175);
+    faculty.getRange('M2').setNumberFormat(EURO_FORMAT).setBackground('#fff2cc')
+      .setNote("Inserisci qui la spesa complessiva dell’hotel. Viene ripartita tra i docenti con la spunta Hotel prenotato.");
+    faculty.getRange('E1').setNote("Compenso standard di € 100 al giorno. Puoi sostituire la formula con un importo concordato.");
+    faculty.getRange('H1').setNote("Spunta solo per i docenti che alloggiano nell’hotel che hai prenotato.");
+    faculty.getRange('L11').setNote('Scrivi una descrizione per ogni altra spesa. Spunta la colonna N per ripartirla tra tutti i docenti in elenco.');
+    faculty.getRange('M3:M9').setFormulas(facultyPanelFormulas(sep).map(formula => [formula]));
+    faculty.getRange('M5:M8').setNumberFormat(EURO_FORMAT);
+    faculty.getRange(11, 13, rows - 9, 1).setNumberFormat(EURO_FORMAT);
+    faculty.getRange(2, 1, rows, 3).setNumberFormat('@');
+    faculty.getRange(2, 5, rows, 2).setNumberFormat(EURO_FORMAT);
+    faculty.getRange(2, 7, rows, 1).setNumberFormat('dd/mm/yyyy')
+      .setDataValidation(SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(false).build());
+    faculty.getRange(2, 9, rows, 2).setNumberFormat(EURO_FORMAT);
+    const checkbox = SpreadsheetApp.newDataValidation().requireCheckbox().setAllowInvalid(false).build();
+    faculty.getRange(2, 8, rows, 1).setDataValidation(checkbox);
+    faculty.getRange(11, 14, rows - 9, 1).setDataValidation(checkbox);
+    if (mds) faculty.getRange(2, 4, rows, 1).setDataValidation(SpreadsheetApp.newDataValidation()
+      .requireValueInList(FACULTY_EXPENSE_ROLES, true).setAllowInvalid(false).build());
+    const formulas = Array.from({length: rows}, (_, i) => facultyExpenseFormulas(i + 2, sep));
+    const defaults = [[5, 'contract'], [9, 'hotel'], [10, 'other']];
+    if (!mds) defaults.push([4, 'role']);
+    defaults.forEach(([column, key]) => {
+      const range = faculty.getRange(2, column, rows, 1);
+      const existing = range.getValues();
+      const currentFormulas = range.getFormulas();
+      range.setValues(formulas.map((entry, i) => [
+        currentFormulas[i][0] || (existing[i][0] === '' ? entry[key] : existing[i][0]),
+      ]));
+    });
+    marker.setNote('Spese docenti v2');
+  }
+
+  const archives = ['Spese precedenti', 'Spese'].filter(name => book.getSheetByName(name));
+  const extras = archives.map(name => "+SUM('" + name + "'!A2:A)").join('');
+  const summaryLabels = [['Totale contratti'], ['Totale spese (esclusi contratti)']];
+  if (summary.getRange('A11').getValue() !== summaryLabels[0][0] ||
+      summary.getRange('A12').getValue() !== summaryLabels[1][0]) {
+    summary.getRange('A11:A12').setValues(summaryLabels);
+  }
+  const summaries = [["=SUM(B11:B12)"],["='Spese docenti'!M5"],["='Spese docenti'!M7" + extras]];
+  [2, 11, 12].forEach((row, i) => {
+    const cell = summary.getRange(row, 2);
+    if (cell.getFormula() !== summaries[i][0]) cell.setFormula(summaries[i][0]).setNumberFormat(EURO_FORMAT);
+  });
+}
+
+function facultyEuro(value) {
+  const [whole, cents] = value.toFixed(2).split('.');
+  return '€ ' + whole.replace(/\B(?=(\d{3})+(?!\d))/g, '.') + ',' + cents;
+}
+
