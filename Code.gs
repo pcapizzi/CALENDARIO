@@ -568,8 +568,8 @@ function setupEvent(workbook, calendar, row, columns, event, code, courseFolder)
   writeEventSummary(calendar, row, columns, eventBook);
   SpreadsheetApp.flush();
   if (activity.getNote().startsWith('evento:')) activity.clearNote();
-  ensureEventSync(workbook);
   ensureEventRefreshCheckbox(eventBook);
+  ensureEventSync(workbook, [eventBook.getId()]);
 }
 
 function readEventSetup(cell) {
@@ -730,10 +730,12 @@ function writeEventSummary(sheet, row, columns, book, requireExistingLink) {
 }
 
 const EVENT_REQUEST_HANDLER = 'aggiornaRichiesteEventiAutomatico';
+const EVENT_EDIT_HANDLER = 'aggiornaSuModificaSchedaEvento';
+const EVENT_TRIGGER_LIMIT = 20;
 const EVENT_LAST_FULL_REFRESH = 'formazione.eventi.ultimoRiepilogo';
 const EVENT_REFRESH_MARKER = 'Aggiorna le spunte e il totale delle spese nel calendario centrale.';
 
-function ensureEventSync(workbook) {
+function ensureEventSync(workbook, eventIds) {
   const settings = PropertiesService.getScriptProperties();
   const user = PropertiesService.getUserProperties();
   settings.setProperty(EVENT_SYNC_CALENDAR, workbook.getId());
@@ -745,8 +747,34 @@ function ensureEventSync(workbook) {
   const triggerId = trigger.getUniqueId();
   user.setProperty(EVENT_SYNC_TRIGGER, triggerId);
   settings.setProperty(EVENT_SYNC_TRIGGER, triggerId);
-  triggers.filter(item => item.getHandlerFunction() === EVENT_SYNC_HANDLER)
-    .forEach(item => ScriptApp.deleteTrigger(item));
+  const oldTimers = triggers.filter(item => item.getHandlerFunction() === EVENT_SYNC_HANDLER);
+  oldTimers.forEach(item => ScriptApp.deleteTrigger(item));
+  const installed = new Set(triggers
+    .filter(item => item.getHandlerFunction() === EVENT_EDIT_HANDLER)
+    .map(item => item.getTriggerSourceId()));
+  let slots = EVENT_TRIGGER_LIMIT - triggers.length + oldTimers.length - (existing ? 0 : 1);
+  for (const id of eventIds) {
+    if (installed.has(id)) continue;
+    if (slots < 1) break;
+    try {
+      ScriptApp.newTrigger(EVENT_EDIT_HANDLER).forSpreadsheet(id).onEdit().create();
+      installed.add(id);
+      slots--;
+    } catch (error) {
+      console.warn('Aggiornamento su modifica non attivato per una scheda: ' + error.message);
+      // Il timer già attivo continuerà a leggere la scheda.
+    }
+  }
+}
+
+function aggiornaSuModificaSchedaEvento(event) {
+  if (!event?.range || !event.source) return;
+  const tab = event.range.getSheet().getName();
+  if (tab !== EVENT_SHEETS.activities && tab !== EVENT_SHEETS.expenses) return;
+  const calendarId = PropertiesService.getScriptProperties().getProperty(EVENT_SYNC_CALENDAR);
+  if (!calendarId) return;
+  SpreadsheetApp.flush();
+  refreshEventSummaries(SpreadsheetApp.openById(calendarId), event.source.getId());
 }
 
 function aggiornaRiepiloghiEventi() {
@@ -820,6 +848,7 @@ function refreshEventSummaries(workbook, eventId, installCheckboxes, requestsOnl
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) throw new Error('Aggiornamento già in corso. Riprova tra poco.');
   try {
+    const eventIds = new Set();
     const completedRequests = new Map();
     const failedRequests = new Set();
     let count = 0;
@@ -834,7 +863,10 @@ function refreshEventSummaries(workbook, eventId, installCheckboxes, requestsOnl
         if (!id || (eventId && eventId !== id)) return;
         try {
           const book = SpreadsheetApp.openById(id);
-          if (installCheckboxes) ensureEventRefreshCheckbox(book);
+          if (installCheckboxes) {
+            eventIds.add(id);
+            ensureEventRefreshCheckbox(book);
+          }
           const check = book.getSheetByName(EVENT_SHEETS.activities)?.getRange('G1');
           const requested = check?.getNote() === EVENT_REFRESH_MARKER && check.isChecked() === true;
           if (requestsOnly && !requested) return;
@@ -853,7 +885,7 @@ function refreshEventSummaries(workbook, eventId, installCheckboxes, requestsOnl
       if (!failedRequests.has(id)) check.uncheck();
     });
     SpreadsheetApp.flush();
-    if (installCheckboxes) ensureEventSync(workbook);
+    if (installCheckboxes) ensureEventSync(workbook, eventIds);
     if (failures.length) throw new Error(failures.slice(0, 5).join('\n'));
     return count;
   } finally {
