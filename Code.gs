@@ -815,8 +815,13 @@ function ensureEventSync(workbook, eventIds) {
 
 function aggiornaSuModificaSchedaEvento(event) {
   if (!event?.range || !event.source) return;
-  const tab = event.range.getSheet().getName();
-  if (![EVENT_SHEETS.activities, EVENT_SHEETS.expenses, 'Spese', 'Spese precedenti'].includes(tab)) return;
+  const range = event.range;
+  const tab = range.getSheet().getName();
+  const editableTab = [EVENT_SHEETS.activities, EVENT_SHEETS.expenses, 'Spese', 'Spese precedenti'].includes(tab);
+  const eventDates = tab === EVENT_SHEETS.summary &&
+    range.getColumn() <= 2 && range.getLastColumn() >= 2 &&
+    range.getRow() <= 8 && range.getLastRow() >= 7;
+  if (!editableTab && !eventDates) return;
   const calendarId = PropertiesService.getScriptProperties().getProperty(EVENT_SYNC_CALENDAR);
   if (!calendarId) return;
   SpreadsheetApp.flush();
@@ -983,6 +988,27 @@ const FACULTY_EXPENSE_ROLES = ["Presidente","Coordinatore","Terzo Membro"];
 const FACULTY_EXPENSE_PANEL = ["Riepilogo spese","Totale hotel","Giorni del corso","Docenti con hotel","Totale contratti","Totale rimborsi","Totale spese (esclusi contratti)","Altre spese da ripartire","Docenti in elenco"];
 const FACULTY_EXTRA_HEADERS = ["Descrizione altra spesa","Importo","Ripartire tra i docenti"];
 
+const FACULTY_HOTEL_DATE_HEADERS = ['Check-in hotel', 'Check-out hotel'];
+const FACULTY_HOTEL_DATE_NOTES = [
+  'Data di arrivo in hotel del docente indicato sulla stessa riga.',
+  'Data di partenza dall’hotel del docente indicato sulla stessa riga.',
+];
+
+function ensureFacultyHotelDates(faculty) {
+  const header = faculty.getRange('O1:P1');
+  const [labels] = header.getValues();
+  if (labels.every((value, i) => value === FACULTY_HOTEL_DATE_HEADERS[i])) return;
+  const dates = faculty.getRange(2, 15, faculty.getMaxRows() - 1, 2);
+  if (labels.some(Boolean) || !dates.isBlank()) {
+    throw new Error('Le colonne O:P contengono già dati. Libera le colonne per aggiungere le date hotel.');
+  }
+  dates.setNumberFormat('dd/mm/yyyy')
+    .setDataValidation(SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(false).build());
+  faculty.setColumnWidths(15, 2, 140);
+  header.setValues([FACULTY_HOTEL_DATE_HEADERS]).setNotes([FACULTY_HOTEL_DATE_NOTES])
+    .setFontWeight('bold').setBackground('#d5eafa');
+}
+
 function ensureFacultyCosts(book, moduleName) {
   const summary = book.getSheetByName(EVENT_SHEETS.summary);
   let faculty = book.getSheetByName(EVENT_SHEETS.expenses);
@@ -1038,6 +1064,8 @@ function ensureFacultyCosts(book, moduleName) {
     });
     marker.setNote('Spese docenti v2');
   }
+
+  ensureFacultyHotelDates(faculty);
 
   const archives = ['Spese precedenti', 'Spese'].filter(name => book.getSheetByName(name));
   const extras = archives.map(name => "+SUM('" + name + "'!A2:A)").join('');
